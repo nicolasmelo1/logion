@@ -108,9 +108,10 @@ def _validate_execution_support(contract: EvalContract) -> None:
                 f"no evaluator for metric {metric.id!r}"
             )
     for assertion in contract.assertions:
-        metric = declared.get(assertion.metric)
+        declared_metric = declared.get(assertion.metric)
         duration = assertion.metric == PLACEHOLDER_METRIC_ID or (
-            metric is not None and metric.kind == "duration_ms"
+            declared_metric is not None
+            and declared_metric.kind == "duration_ms"
         )
         if duration:
             raise EvalContractUnsupported(
