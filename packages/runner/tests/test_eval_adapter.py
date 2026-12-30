@@ -4,6 +4,7 @@ refuses cross-pair comparisons with exit 3."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import subprocess
 import sys
@@ -334,6 +335,32 @@ def _write_contract_copy(document: dict, directory: Path, name: str) -> Path:
     return path
 
 
+def _write_subject_contract(
+    directory: Path,
+    name: str,
+    subject_document: dict,
+    mutate,
+) -> tuple[Path, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    subject_bytes = json.dumps(subject_document, sort_keys=True).encode()
+    subject_path = directory / "normalize_input.json"
+    subject_path.write_bytes(subject_bytes)
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    document["fixtures"][0]["digest"] = hashlib.sha256(
+        subject_bytes
+    ).hexdigest()
+    mutate(document)
+    contract_path = directory / name
+    contract_path.write_text(json.dumps(document, indent=2) + "\n")
+    return contract_path, subject_path
+
+
+WRONG_SUBJECT = {
+    "input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"},
+    "expected": {"input": {"name": "Wrong", "email": "wrong@example.com"}},
+}
+
+
 def test_golden_and_expected_flipped_control_verdicts(
     tmp_path: Path,
 ) -> None:
@@ -575,9 +602,206 @@ def test_invalid_entrypoint_still_fails(tmp_path: Path) -> None:
     assert "result" not in payload
 
 
+def test_wrong_subject_never_passes_golden_contract(
+    tmp_path: Path,
+) -> None:
+    contract_path, subject_path = _write_subject_contract(
+        tmp_path / "wrong", "golden.json", WRONG_SUBJECT, lambda _doc: None
+    )
+
+    proc = _run_eval_cli(contract_path, subject_path)
+
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["result"]["outcome"] == "failed"
+    assert payload["assertion_outcomes"] == {"output_matches_golden": False}
+
+
+def test_executor_rejects_empty_assertions_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from logion_eval_contract import parse_contract_document
+
+    from logion_runner.evals import executor as executor_module
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    document["assertions"] = []
+    contract = parse_contract_document(document)
+
+    def _must_not_execute(_self, *_args, **_kwargs):
+        raise AssertionError("subject executed with empty assertions")
+
+    monkeypatch.setattr(
+        executor_module.LocalTestBackend,
+        "execute",
+        _must_not_execute,
+    )
+    with pytest.raises(EvalExecutionError, match="no assertions"):
+        execute_eval_contract(
+            contract,
+            (FIXTURES / "normalize_input.json").read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=FIXTURES,
+        )
+
+
+def test_missing_observation_is_not_coerced_to_none(
+    tmp_path: Path,
+) -> None:
+    from logion_eval_contract import parse_contract_file
+
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    def _remove_cases_metric(document: dict) -> None:
+        document["metrics"] = [
+            metric
+            for metric in document["metrics"]
+            if metric["id"] != "cases_passed"
+        ]
+        document["assertions"] = [
+            {
+                "id": "not_zero",
+                "operator": "ne",
+                "metric": "cases_passed",
+                "expected": 0,
+            }
+        ]
+
+    contract_path, _subject_path = _write_subject_contract(
+        tmp_path / "missing",
+        "missing.json",
+        WRONG_SUBJECT,
+        _remove_cases_metric,
+    )
+    contract = parse_contract_file(contract_path)
+
+    with pytest.raises(EvalExecutionError, match="missing observation"):
+        execute_eval_contract(
+            contract,
+            (tmp_path / "missing" / "normalize_input.json").read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=contract_path.parent,
+        )
+
+
+def test_explicit_null_and_observed_field_assertions_still_work(
+    tmp_path: Path,
+) -> None:
+    subject_document = {
+        "input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"}
+    }
+
+    def _observed_fields(document: dict) -> None:
+        document["assertions"] = [
+            {
+                "id": "normalized_contains",
+                "operator": "contains",
+                "metric": "normalized",
+                "expected": "Grace Hopper",
+            },
+            {
+                "id": "explicit_null",
+                "operator": "eq",
+                "metric": "expected",
+                "expected": None,
+            },
+        ]
+
+    contract_path, subject_path = _write_subject_contract(
+        tmp_path / "observed",
+        "observed.json",
+        subject_document,
+        _observed_fields,
+    )
+
+    proc = _run_eval_cli(contract_path, subject_path)
+
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["result"]["outcome"] == "passed"
+    assert payload["assertion_outcomes"] == {
+        "normalized_contains": True,
+        "explicit_null": True,
+    }
+
+
+def test_cases_passed_metric_requires_present_observations() -> None:
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        _metric_observation,
+    )
+
+    with pytest.raises(EvalExecutionError, match="missing observation"):
+        _metric_observation("cases_passed", {})
+
+
+@pytest.mark.parametrize(
+    ("metric_id", "bad_kind"),
+    [("cases_passed", "cost_usd"), ("duration_ms", "count")],
+)
+def test_executor_rejects_metric_kind_mismatch_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    metric_id: str,
+    bad_kind: str,
+) -> None:
+    from logion_eval_contract import parse_contract_document
+
+    from logion_runner.evals import executor as executor_module
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    for metric in document["metrics"]:
+        if metric["id"] == metric_id:
+            metric["kind"] = bad_kind
+    contract = parse_contract_document(document)
+
+    def _must_not_execute(_self, *_args, **_kwargs):
+        raise AssertionError("subject executed with mismatched metric kind")
+
+    monkeypatch.setattr(
+        executor_module.LocalTestBackend,
+        "execute",
+        _must_not_execute,
+    )
+    with pytest.raises(EvalExecutionError, match="requires kind"):
+        execute_eval_contract(
+            contract,
+            (FIXTURES / "normalize_input.json").read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=FIXTURES,
+        )
+
+
 @pytest.mark.parametrize(
     "mutation",
-    ["two_steps", "two_outputs", "duration_assertion"],
+    [
+        "two_steps",
+        "two_outputs",
+        "duration_assertion",
+        "empty_assertions",
+        "metric_kind_mismatch",
+    ],
 )
 def test_cli_rejects_unsupported_contract_unambiguously(
     tmp_path: Path, mutation: str
@@ -597,13 +821,17 @@ def test_cli_rejects_unsupported_contract_unambiguously(
             "name": "second_output",
             "path": "outputs/second.json",
         })
-    else:
+    elif mutation == "duration_assertion":
         document["assertions"].append({
             "id": "under_one_millisecond",
             "operator": "lte",
             "metric": "duration_ms",
             "expected": 1,
         })
+    elif mutation == "empty_assertions":
+        document["assertions"] = []
+    else:
+        document["metrics"][0]["kind"] = "cost_usd"
     contract_path = _write_contract_copy(
         document, tmp_path, f"{mutation}.json"
     )
