@@ -706,6 +706,11 @@ def test_explicit_null_and_observed_field_assertions_still_work(
     }
 
     def _observed_fields(document: dict) -> None:
+        document["metrics"] = [
+            metric
+            for metric in document["metrics"]
+            if metric["id"] != "cases_passed"
+        ]
         document["assertions"] = [
             {
                 "id": "normalized_contains",
@@ -748,6 +753,66 @@ def test_cases_passed_metric_requires_present_observations() -> None:
 
     with pytest.raises(EvalExecutionError, match="missing observation"):
         _metric_observation("cases_passed", {})
+
+
+@pytest.mark.parametrize(
+    "subject_document",
+    [
+        {"input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"}},
+        {
+            "input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"},
+            "expected": {},
+        },
+        {
+            "input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"},
+            "expected": {"input": "not-an-object"},
+        },
+        {
+            "input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"},
+            "expected": {"input": None},
+        },
+    ],
+)
+def test_cases_passed_requires_comparable_expected_structure(
+    tmp_path: Path, subject_document: dict
+) -> None:
+    from logion_eval_contract import parse_contract_file
+
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    def _assert_zero_cases(document: dict) -> None:
+        document["assertions"] = [
+            {
+                "id": "zero_cases",
+                "operator": "eq",
+                "metric": "cases_passed",
+                "expected": 0,
+            }
+        ]
+
+    contract_path, _subject_path = _write_subject_contract(
+        tmp_path / "invalid_expected",
+        "invalid_expected.json",
+        subject_document,
+        _assert_zero_cases,
+    )
+    contract = parse_contract_file(contract_path)
+
+    with pytest.raises(EvalExecutionError, match="invalid observation"):
+        execute_eval_contract(
+            contract,
+            (
+                tmp_path / "invalid_expected" / "normalize_input.json"
+            ).read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=contract_path.parent,
+        )
 
 
 @pytest.mark.parametrize(
