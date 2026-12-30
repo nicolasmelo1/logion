@@ -51,11 +51,16 @@ EVAL_SUBJECT_JOB_TYPE = "eval_normalize"
 #: Contract actions this executor knows. Anything else fails closed.
 SUPPORTED_ACTIONS = ("execute_subject",)
 
-#: Metric ids the reference executor can actually observe.
-SUPPORTED_METRIC_IDS = ("cases_passed",)
-
 #: Metric that only carries a placeholder value for schema compatibility.
 PLACEHOLDER_METRIC_ID = "duration_ms"
+
+#: Metric ids the reference executor supports, and the only kind each
+#: may declare. A mismatch would publish one quantity under another
+#: quantity's name.
+SUPPORTED_METRIC_KINDS = {
+    "cases_passed": "count",
+    PLACEHOLDER_METRIC_ID: "duration_ms",
+}
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,40 @@ def _unsupported_step(contract: EvalContract) -> str | None:
     return None
 
 
+def _validate_metric_kinds(contract: EvalContract) -> None:
+    for metric in contract.metrics:
+        expected_kind = SUPPORTED_METRIC_KINDS.get(metric.id)
+        if expected_kind is None:
+            raise EvalContractUnsupported(
+                f"no evaluator for metric {metric.id!r}"
+            )
+        if metric.kind != expected_kind:
+            raise EvalContractUnsupported(
+                f"metric {metric.id!r} requires kind {expected_kind!r},"
+                f" got {metric.kind!r}"
+            )
+
+
+def _validate_assertion_targets(contract: EvalContract) -> None:
+    if not contract.assertions:
+        raise EvalContractUnsupported(
+            "contract declares no assertions to grade"
+        )
+    declared = {metric.id: metric for metric in contract.metrics}
+    for assertion in contract.assertions:
+        declared_metric = declared.get(assertion.metric)
+        duration = assertion.metric == PLACEHOLDER_METRIC_ID or (
+            declared_metric is not None
+            and declared_metric.kind == "duration_ms"
+        )
+        if duration:
+            raise EvalContractUnsupported(
+                f"assertion {assertion.id!r} targets metric"
+                f" {assertion.metric!r}: duration_ms is a placeholder,"
+                " not a supported measurement"
+            )
+
+
 def _validate_execution_support(contract: EvalContract) -> None:
     """Reject contract shapes the reference executor must not approximate."""
     unsupported = _unsupported_step(contract)
@@ -99,26 +138,8 @@ def _validate_execution_support(contract: EvalContract) -> None:
             "reference executor supports exactly one declared output,"
             f" got {len(contract.outputs)}"
         )
-    declared = {metric.id: metric for metric in contract.metrics}
-    for metric in contract.metrics:
-        if metric.id == PLACEHOLDER_METRIC_ID:
-            continue
-        if metric.id not in SUPPORTED_METRIC_IDS:
-            raise EvalContractUnsupported(
-                f"no evaluator for metric {metric.id!r}"
-            )
-    for assertion in contract.assertions:
-        declared_metric = declared.get(assertion.metric)
-        duration = assertion.metric == PLACEHOLDER_METRIC_ID or (
-            declared_metric is not None
-            and declared_metric.kind == "duration_ms"
-        )
-        if duration:
-            raise EvalContractUnsupported(
-                f"assertion {assertion.id!r} targets metric"
-                f" {assertion.metric!r}: duration_ms is a placeholder,"
-                " not a supported measurement"
-            )
+    _validate_metric_kinds(contract)
+    _validate_assertion_targets(contract)
 
 
 def _limits_for(contract: EvalContract) -> dict[str, int]:
@@ -194,7 +215,20 @@ def _metric_observation(
     asserts.
     """
     if metric_id == "cases_passed":
+        if (
+            "normalized" not in observed_document
+            or "expected" not in observed_document
+        ):
+            raise EvalExecutionError(
+                "missing observation for metric 'cases_passed':"
+                " output lacks normalized or expected"
+            )
         normalized = observed_document.get("normalized")
+        if not isinstance(normalized, dict):
+            raise EvalExecutionError(
+                "missing observation for metric 'cases_passed':"
+                " normalized must be an object"
+            )
         expected = observed_document.get("expected")
         expected_output = (
             expected.get("input") if isinstance(expected, dict) else None
@@ -320,6 +354,22 @@ def execute_eval_contract(
     )
 
 
+def _observed_for_assertion(
+    assertion_id: str,
+    metric_id: str,
+    metrics_by_id: dict[str, MetricValue],
+    observed_document: JsonObject,
+) -> object:
+    if metric_id in metrics_by_id:
+        return metrics_by_id[metric_id].value
+    if metric_id not in observed_document:
+        raise EvalExecutionError(
+            f"missing observation for assertion {assertion_id!r}:"
+            f" output has no field {metric_id!r}"
+        )
+    return _scalarize(observed_document[metric_id])
+
+
 def _limitations_for(contract: EvalContract) -> str:
     """State the known limit of the deterministic result document."""
     if any(
@@ -363,11 +413,12 @@ def _grade(
 
     outcomes: list[AssertionOutcome] = []
     for assertion in contract.assertions:
-        observed: object
-        if assertion.metric in metrics_by_id:
-            observed = metrics_by_id[assertion.metric].value
-        else:
-            observed = _scalarize(observed_document.get(assertion.metric))
+        observed = _observed_for_assertion(
+            assertion.id,
+            assertion.metric,
+            metrics_by_id,
+            observed_document,
+        )
         try:
             holds = _assertion_holds(
                 assertion.operator, assertion.expected, observed
