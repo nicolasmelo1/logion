@@ -3,6 +3,7 @@ refuses cross-pair comparisons with exit 3."""
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import sys
@@ -303,3 +304,315 @@ def test_unsupported_requirement_rejects_before_execution() -> None:
     # The untouched contract resolves — proof the rejection came from the
     # requirement, not the fixture.
     assert resolve_eval_job(contract, subject).job_type == "eval"
+
+
+def _run_eval_cli(
+    contract_path: Path, subject_path: Path
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "logion_runner.cli",
+            "eval",
+            "run",
+            str(contract_path),
+            "--subject",
+            str(subject_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _write_contract_copy(document: dict, directory: Path, name: str) -> Path:
+    directory.joinpath("normalize_input.json").write_bytes(
+        (FIXTURES / "normalize_input.json").read_bytes()
+    )
+    path = directory / name
+    path.write_text(json.dumps(document, indent=2) + "\n")
+    return path
+
+
+def test_golden_and_expected_flipped_control_verdicts(
+    tmp_path: Path,
+) -> None:
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    control_document = copy.deepcopy(document)
+    control_document["assertions"][0]["expected"] = 0
+    control_contract = _write_contract_copy(
+        control_document, tmp_path, "control_contract.json"
+    )
+    subject = FIXTURES / "normalize_input.json"
+    subject_copy = tmp_path / "normalize_input.json"
+    assert subject_copy.read_bytes() == subject.read_bytes()
+
+    first = _run_eval_cli(FIXTURES / "golden_contract.json", subject)
+    second = _run_eval_cli(FIXTURES / "golden_contract.json", subject)
+    control = _run_eval_cli(control_contract, subject_copy)
+
+    assert [first.returncode, second.returncode, control.returncode] == [
+        0,
+        0,
+        0,
+    ]
+    first_payload = json.loads(first.stdout)
+    second_payload = json.loads(second.stdout)
+    control_payload = json.loads(control.stdout)
+    assert first_payload["ok"] is True
+    assert first_payload["result"]["outcome"] == "passed"
+    assert second_payload["result"]["outcome"] == "passed"
+    assert control_payload["ok"] is True
+    assert control_payload["result"]["outcome"] == "failed"
+    assert control_payload["assertion_outcomes"] == {
+        "output_matches_golden": False
+    }
+    digest = first_payload["result"]["subject_digest"]
+    assert digest == second_payload["result"]["subject_digest"]
+    assert digest == control_payload["result"]["subject_digest"]
+    assert (
+        control_payload["result"]["contract_digest"]
+        != first_payload["result"]["contract_digest"]
+    )
+
+
+def test_executor_rejects_multiple_steps_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from logion_eval_contract import parse_contract_document
+
+    from logion_runner.evals import executor as executor_module
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    document["steps"].append({
+        "id": "second_step",
+        "action": "execute_subject",
+        "params": {
+            "entrypoint": "other",
+            "input": "normalize_input.json",
+        },
+    })
+    contract = parse_contract_document(document)
+
+    def _must_not_execute(_self, *_args, **_kwargs):
+        raise AssertionError("subject executed for unsupported multiplicity")
+
+    monkeypatch.setattr(
+        executor_module.LocalTestBackend,
+        "execute",
+        _must_not_execute,
+    )
+    with pytest.raises(EvalExecutionError, match="exactly one"):
+        execute_eval_contract(
+            contract,
+            (FIXTURES / "normalize_input.json").read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=FIXTURES,
+        )
+
+
+def test_executor_rejects_multiple_outputs_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from logion_eval_contract import parse_contract_document
+
+    from logion_runner.evals import executor as executor_module
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    document["outputs"].append({
+        "name": "second_output",
+        "path": "outputs/second.json",
+    })
+    contract = parse_contract_document(document)
+
+    def _must_not_execute(_self, *_args, **_kwargs):
+        raise AssertionError("subject executed for unsupported outputs")
+
+    monkeypatch.setattr(
+        executor_module.LocalTestBackend,
+        "execute",
+        _must_not_execute,
+    )
+    with pytest.raises(EvalExecutionError, match="exactly one declared"):
+        execute_eval_contract(
+            contract,
+            (FIXTURES / "normalize_input.json").read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=FIXTURES,
+        )
+
+
+def test_executor_rejects_duration_assertion_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from logion_eval_contract import parse_contract_document
+
+    from logion_runner.evals import executor as executor_module
+    from logion_runner.evals.executor import (
+        EvalExecutionError,
+        execute_eval_contract,
+    )
+
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    document["assertions"].append({
+        "id": "under_one_millisecond",
+        "operator": "lte",
+        "metric": "duration_ms",
+        "expected": 1,
+    })
+    contract = parse_contract_document(document)
+
+    def _must_not_execute(_self, *_args, **_kwargs):
+        raise AssertionError("subject executed for placeholder assertion")
+
+    monkeypatch.setattr(
+        executor_module.LocalTestBackend,
+        "execute",
+        _must_not_execute,
+    )
+    with pytest.raises(EvalExecutionError, match="duration_ms"):
+        execute_eval_contract(
+            contract,
+            (FIXTURES / "normalize_input.json").read_bytes(),
+            harness_id="logion-node",
+            harness_version="0.1.0",
+            model_id="reference-subject",
+            model_version="1.0.0",
+            contract_dir=FIXTURES,
+        )
+
+
+def test_golden_metric_only_declaration_stays_compatible() -> None:
+    from logion_runner.evals.executor import execute_eval_contract
+
+    contract = parse_contract_file(FIXTURES / "golden_contract.json")
+    outcome = execute_eval_contract(
+        contract,
+        (FIXTURES / "normalize_input.json").read_bytes(),
+        harness_id="logion-node",
+        harness_version="0.1.0",
+        model_id="reference-subject",
+        model_version="1.0.0",
+        contract_dir=FIXTURES,
+    )
+
+    assert outcome.result_document["outcome"] == "passed"
+    metrics = {
+        metric["id"]: metric for metric in outcome.result_document["metrics"]
+    }
+    assert metrics["duration_ms"]["value"] == 0
+    limitations = outcome.result_document["limitations"]
+    assert "placeholder" in limitations
+
+
+def test_wall_ms_stays_outside_deterministic_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from logion_runner.evals import executor as executor_module
+    from logion_runner.evals.executor import execute_eval_contract
+
+    clock_values = iter([100.0, 100.005, 5000.0, 5010.0])
+
+    class _FakeTime:
+        def monotonic(self) -> float:
+            return next(clock_values)
+
+    monkeypatch.setattr(executor_module, "time", _FakeTime())
+    contract = parse_contract_file(FIXTURES / "golden_contract.json")
+    subject = (FIXTURES / "normalize_input.json").read_bytes()
+    first = execute_eval_contract(
+        contract,
+        subject,
+        harness_id="logion-node",
+        harness_version="0.1.0",
+        model_id="reference-subject",
+        model_version="1.0.0",
+        contract_dir=FIXTURES,
+    )
+    second = execute_eval_contract(
+        contract,
+        subject,
+        harness_id="logion-node",
+        harness_version="0.1.0",
+        model_id="reference-subject",
+        model_version="1.0.0",
+        contract_dir=FIXTURES,
+    )
+
+    assert first.wall_ms != second.wall_ms
+    assert first.result_document == second.result_document
+    assert "wall_ms" not in first.result_document
+    assert first.result_document["resource_usage"] == {}
+
+
+def test_invalid_entrypoint_still_fails(tmp_path: Path) -> None:
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    document["steps"][0]["params"]["entrypoint"] = "other"
+    contract_path = _write_contract_copy(
+        document, tmp_path, "invalid_entrypoint.json"
+    )
+
+    proc = _run_eval_cli(contract_path, FIXTURES / "normalize_input.json")
+
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["failure"] == "eval_execution_failed"
+    assert "result" not in payload
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["two_steps", "two_outputs", "duration_assertion"],
+)
+def test_cli_rejects_unsupported_contract_unambiguously(
+    tmp_path: Path, mutation: str
+) -> None:
+    document = json.loads((FIXTURES / "golden_contract.json").read_text())
+    if mutation == "two_steps":
+        document["steps"].append({
+            "id": "second_step",
+            "action": "execute_subject",
+            "params": {
+                "entrypoint": "other",
+                "input": "normalize_input.json",
+            },
+        })
+    elif mutation == "two_outputs":
+        document["outputs"].append({
+            "name": "second_output",
+            "path": "outputs/second.json",
+        })
+    else:
+        document["assertions"].append({
+            "id": "under_one_millisecond",
+            "operator": "lte",
+            "metric": "duration_ms",
+            "expected": 1,
+        })
+    contract_path = _write_contract_copy(
+        document, tmp_path, f"{mutation}.json"
+    )
+
+    proc = _run_eval_cli(contract_path, FIXTURES / "normalize_input.json")
+
+    assert proc.returncode == 2
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload.get("executed") is not True
+    assert payload["failure"] == "eval_contract_unsupported"
+    assert "result" not in payload
