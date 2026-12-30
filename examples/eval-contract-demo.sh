@@ -10,6 +10,7 @@ if [[ -z "$OUT" ]]; then
   echo "Demo output: $OUT"
 fi
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 if [[ -n "${PYTHON:-}" ]]; then
   PY="$PYTHON"
@@ -50,10 +51,9 @@ PY
 "$PY" -m logion_runner.cli eval run "$OUT/control_contract.json" \
   --subject "$OUT/normalize_input.json" > "$OUT/control.json"
 
-"$PY" - "$OUT" "$start" <<'PY'
-import json, pathlib, sys, time
+"$PY" - "$OUT" <<'PY'
+import json, pathlib, sys
 out = pathlib.Path(sys.argv[1])
-start = float(sys.argv[2])
 r1 = json.loads((out / "run1.json").read_text())
 r2 = json.loads((out / "run2.json").read_text())
 c = json.loads((out / "control.json").read_text())
@@ -79,12 +79,12 @@ print("Duration placeholder: %s | limitations: %s" % (
     next(m["value"] for m in a["metrics"] if m["id"] == "duration_ms"),
     a["limitations"],
 ))
-print("Demo duration seconds: %.3f" % (time.monotonic() - start))
 PY
 
-"$PY" - "$ROOT" "$OUT" <<'PY'
-import copy, hashlib, json, os, pathlib, subprocess, sys
+"$PY" - "$ROOT" "$OUT" "$start" <<'PY'
+import copy, hashlib, json, os, pathlib, subprocess, sys, time
 repo, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+start = float(sys.argv[3])
 py = os.environ["DEMO_PY"]
 base = json.loads((repo / "packages/eval-contract/tests/fixtures/golden_contract.json").read_text())
 fixture = repo / "packages/eval-contract/tests/fixtures/normalize_input.json"
@@ -127,6 +127,10 @@ def missing_observation(doc):
 
 def bad_entrypoint(doc):
     doc["steps"][0]["params"]["entrypoint"] = "other"
+
+def invalid_expected_contract(doc):
+    doc["assertions"] = [{"id": "zero_cases", "operator": "eq",
+        "metric": "cases_passed", "expected": 0}]
 
 def make_subject_contract(name, subject_document, mutate):
     sub = out / (name + "_subject")
@@ -172,10 +176,25 @@ assert proc.returncode == 1 and payload["ok"] is False
 assert payload["failure"] == "eval_execution_failed" and "result" not in payload
 print("Missing observation: exit=1 ok=False failure=eval_execution_failed")
 
+path, subject = make_subject_contract(
+    "invalid_expected",
+    {
+        "input": {"name": " Grace Hopper ", "email": "GRACE@NAVY.MIL"},
+        "expected": {},
+    },
+    invalid_expected_contract,
+)
+proc = run(path, subject)
+payload = json.loads(proc.stdout)
+assert proc.returncode == 1 and payload["ok"] is False
+assert payload["failure"] == "eval_execution_failed" and "result" not in payload
+print("Invalid expected structure: exit=1 ok=False failure=eval_execution_failed")
+
 proc = run(make("bad_entrypoint.json", bad_entrypoint))
 payload = json.loads(proc.stdout)
 assert proc.returncode == 1 and payload["ok"] is False
 assert payload["failure"] == "eval_execution_failed" and "result" not in payload
 print("Invalid entrypoint: exit=%s ok=%s failure=%s" % (
     proc.returncode, payload["ok"], payload["failure"]))
+print("Demo duration seconds: %.3f" % (time.monotonic() - start))
 PY

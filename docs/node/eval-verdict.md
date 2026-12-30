@@ -28,10 +28,13 @@ That rejection returns `failure: eval_contract_unsupported` with exit
 An assertion over an observed output field must find that field: a
 missing field is an error rather than an implicit `None`, while a field
 that is explicitly present as JSON `null` remains a valid observed
-value. Assertions over fields that actually exist, and over declared
-metrics, continue to work. A deliberately wrong subject therefore ends
-in `outcome: failed` and can never become a pass through an empty
-assertion list, a missing observation, or a relabelled metric kind.
+value. For the `cases_passed` metric, `normalized` and `expected.input`
+must both be objects; a malformed or absent expected structure is an
+error, not a phantom zero. Assertions over fields that actually exist,
+and over declared metrics, continue to work. A deliberately wrong subject
+therefore ends in `outcome: failed` and can never become a pass through
+an empty assertion list, a missing observation, a malformed expected
+shape, or a relabelled metric kind.
 
 Tests assert on `ok`, the failure name, and the absence of a result, so
 any JSON printed by the CLI is not mistaken for success.
