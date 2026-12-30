@@ -116,6 +116,7 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
         return _EXIT_INVALID
     # Execute the subject through the sandbox and grade the outputs.
     from logion_runner.evals.executor import (
+        EvalContractUnsupported,
         EvalExecutionError,
         execute_eval_contract,
     )
@@ -134,6 +135,13 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
         _print({
             "ok": False,
             "failure": exc.code,
+            "detail": str(exc),
+        })
+        return _EXIT_INVALID
+    except EvalContractUnsupported as exc:
+        _print({
+            "ok": False,
+            "failure": "eval_contract_unsupported",
             "detail": str(exc),
         })
         return _EXIT_INVALID
