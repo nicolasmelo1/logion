@@ -226,14 +226,22 @@ def _metric_observation(
         normalized = observed_document.get("normalized")
         if not isinstance(normalized, dict):
             raise EvalExecutionError(
-                "missing observation for metric 'cases_passed':"
+                "invalid observation for metric 'cases_passed':"
                 " normalized must be an object"
             )
         expected = observed_document.get("expected")
-        expected_output = (
-            expected.get("input") if isinstance(expected, dict) else None
-        )
-        return int(normalized == expected_output)
+        if not isinstance(expected, dict) or "input" not in expected:
+            raise EvalExecutionError(
+                "invalid observation for metric 'cases_passed':"
+                " expected must be an object with an input field"
+            )
+        expected_input = expected.get("input")
+        if not isinstance(expected_input, dict):
+            raise EvalExecutionError(
+                "invalid observation for metric 'cases_passed':"
+                " expected.input must be an object"
+            )
+        return int(normalized == expected_input)
     if metric_id == PLACEHOLDER_METRIC_ID:
         # Compatibility placeholder only, not a measurement. Assertions on
         # it are rejected before execution; wall_ms stays outside the
