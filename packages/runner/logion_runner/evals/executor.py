@@ -41,11 +41,21 @@ class EvalExecutionError(RuntimeError):
     """The contract declares work no executor can perform."""
 
 
+class EvalContractUnsupported(EvalExecutionError):
+    """The contract asks for an execution shape this executor lacks."""
+
+
 #: Job type the payload process executes for the reference subject.
 EVAL_SUBJECT_JOB_TYPE = "eval_normalize"
 
 #: Contract actions this executor knows. Anything else fails closed.
 SUPPORTED_ACTIONS = ("execute_subject",)
+
+#: Metric ids the reference executor can actually observe.
+SUPPORTED_METRIC_IDS = ("cases_passed",)
+
+#: Metric that only carries a placeholder value for schema compatibility.
+PLACEHOLDER_METRIC_ID = "duration_ms"
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,44 @@ def _unsupported_step(contract: EvalContract) -> str | None:
         if step.action not in SUPPORTED_ACTIONS:
             return step.action
     return None
+
+
+def _validate_execution_support(contract: EvalContract) -> None:
+    """Reject contract shapes the reference executor must not approximate."""
+    unsupported = _unsupported_step(contract)
+    if unsupported is not None:
+        raise EvalContractUnsupported(
+            f"no executor for contract step action {unsupported!r}"
+        )
+    if len(contract.steps) != 1:
+        raise EvalContractUnsupported(
+            "reference executor supports exactly one execute_subject step,"
+            f" got {len(contract.steps)}"
+        )
+    if len(contract.outputs) != 1:
+        raise EvalContractUnsupported(
+            "reference executor supports exactly one declared output,"
+            f" got {len(contract.outputs)}"
+        )
+    declared = {metric.id: metric for metric in contract.metrics}
+    for metric in contract.metrics:
+        if metric.id == PLACEHOLDER_METRIC_ID:
+            continue
+        if metric.id not in SUPPORTED_METRIC_IDS:
+            raise EvalContractUnsupported(
+                f"no evaluator for metric {metric.id!r}"
+            )
+    for assertion in contract.assertions:
+        metric = declared.get(assertion.metric)
+        duration = assertion.metric == PLACEHOLDER_METRIC_ID or (
+            metric is not None and metric.kind == "duration_ms"
+        )
+        if duration:
+            raise EvalContractUnsupported(
+                f"assertion {assertion.id!r} targets metric"
+                f" {assertion.metric!r}: duration_ms is a placeholder,"
+                " not a supported measurement"
+            )
 
 
 def _limits_for(contract: EvalContract) -> dict[str, int]:
@@ -151,10 +199,10 @@ def _metric_observation(
             expected.get("input") if isinstance(expected, dict) else None
         )
         return int(normalized == expected_output)
-    if metric_id == "duration_ms":
-        # The reference contract declares this catalog metric but does not
-        # assert it; timing belongs to the receipt, not the deterministic
-        # result.
+    if metric_id == PLACEHOLDER_METRIC_ID:
+        # Compatibility placeholder only, not a measurement. Assertions on
+        # it are rejected before execution; wall_ms stays outside the
+        # deterministic result.
         return 0
     # Timing is NOT part of the normalized result: it is not a function
     # of (contract, subject, output), so including it would break the
@@ -194,11 +242,7 @@ def execute_eval_contract(
     the adapter so the published result is byte-identical to what a
     coordinator-leased run would publish.
     """
-    unsupported = _unsupported_step(contract)
-    if unsupported is not None:
-        raise EvalExecutionError(
-            f"no executor for contract step action {unsupported!r}"
-        )
+    _validate_execution_support(contract)
 
     job = resolve_eval_job(contract, subject_bytes, contract_dir=contract_dir)
 
@@ -275,6 +319,19 @@ def execute_eval_contract(
     )
 
 
+def _limitations_for(contract: EvalContract) -> str:
+    """State the known limit of the deterministic result document."""
+    if any(
+        metric.id == PLACEHOLDER_METRIC_ID or metric.kind == "duration_ms"
+        for metric in contract.metrics
+    ):
+        return (
+            "duration_ms metric is a placeholder (0), not a measurement;"
+            " wall_ms is reported separately"
+        )
+    return "no known limitations"
+
+
 def _grade(
     contract: EvalContract,
     job: ResolvedEvalJob,
@@ -341,7 +398,7 @@ def _grade(
             if output.path in execution.output_files
         },
         {},
-        "no known limitations",
+        _limitations_for(contract),
     )
     return GradedOutcome(
         result_document=result.to_json(),
