@@ -27,7 +27,20 @@ sandbox path; it is not part of this demo.
 
 The executor supports exactly one `execute_subject` step and exactly
 one declared output. A contract declaring more is rejected before
-execution instead of silently selecting the first entry. See
-[eval-normalization.md](eval-normalization.md) for the result document
-and [eval-verdict.md](eval-verdict.md) for how verdicts and rejections
-are reported.
+execution instead of silently selecting the first entry. It also
+requires at least one assertion, and supports these metric id/kind
+pairs explicitly: `cases_passed`/`count` and `duration_ms`/`duration_ms`
+(the latter a placeholder). Any other metric id or mismatched kind is
+rejected before execution.
+
+The versioned offline demo is `examples/eval-contract-demo.sh`:
+
+```bash
+bash examples/eval-contract-demo.sh
+```
+
+It uses only tracked fixtures, writes into a fresh temporary directory
+(or the output directory you pass), and requires no pre-generated
+artifacts. See [eval-normalization.md](eval-normalization.md) for the
+result document and [eval-verdict.md](eval-verdict.md) for how verdicts
+and rejections are reported.

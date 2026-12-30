@@ -16,13 +16,25 @@ the subject:
 
 - more than one `execute_subject` step;
 - more than one declared output;
-- an assertion that reads the `duration_ms` placeholder.
+- an assertion that reads the `duration_ms` placeholder;
+- an empty assertion list;
+- a metric id/kind mismatch, such as `cases_passed` declared as
+  `cost_usd`.
 
 That rejection returns `failure: eval_contract_unsupported` with exit
 `2`. An invalid entrypoint still fails at execution with exit `1` and
-`failure: eval_execution_failed`. Tests assert on `ok`, the failure
-name, and the absence of a result, so any JSON printed by the CLI is not
-mistaken for success.
+`failure: eval_execution_failed`.
+
+An assertion over an observed output field must find that field: a
+missing field is an error rather than an implicit `None`, while a field
+that is explicitly present as JSON `null` remains a valid observed
+value. Assertions over fields that actually exist, and over declared
+metrics, continue to work. A deliberately wrong subject therefore ends
+in `outcome: failed` and can never become a pass through an empty
+assertion list, a missing observation, or a relabelled metric kind.
+
+Tests assert on `ok`, the failure name, and the absence of a result, so
+any JSON printed by the CLI is not mistaken for success.
 
 The demo runs `LocalTestBackend` from a clean offline checkout. It shows
 the contract, normalization, and verdict discipline on synthetic data.
